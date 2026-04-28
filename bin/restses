@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+session_dir="${XDG_DATA_HOME:-$HOME/.local/share}/kitty-sessions"
+sock_pattern="${KITTY_SESSION_SOCK_PATTERN:-@kitty-{kitty_pid}.sock}"
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+ensure_session_dir() {
+  mkdir -p "$session_dir"
+}
+
+session_path() {
+  local name="${1:-}"
+
+  name="${name##*/}"
+  name="${name%.kitty}"
+  [[ -n "$name" ]] || die "session name is required"
+
+  printf '%s/%s.kitty\n' "$session_dir" "$name"
+}
+
+require_kitty() {
+  command -v kitty >/dev/null 2>&1 || die "kitty is not installed or not on PATH"
+}
+
+discover_sockets() {
+  local sock_glob
+  sock_glob="${sock_pattern//\{kitty_pid\}/*}"
+
+  if [[ "$sock_pattern" == @* ]]; then
+    awk 'NR > 1 { print $NF }' /proc/net/unix 2>/dev/null | while IFS= read -r sock; do
+      [[ -n "$sock" && "$sock" == $sock_glob ]] && printf '%s\n' "$sock"
+    done
+  else
+    compgen -G "$sock_glob" || true
+  fi | sort -u
+}
+
+choose_socket() {
+  local sockets choice
+
+  if [[ -n "${KITTY_LISTEN_ON:-}" ]]; then
+    printf '%s\n' "$KITTY_LISTEN_ON"
+    return
+  fi
+
+  mapfile -t sockets < <(discover_sockets)
+
+  case "${#sockets[@]}" in
+    0)
+      die "no kitty sockets found; set listen_on in kitty.conf and restart kitty"
+      ;;
+    1)
+      printf '%s\n' "${sockets[0]}"
+      ;;
+    *)
+      command -v fzf >/dev/null 2>&1 || die "fzf is required to choose between multiple kitty instances"
+      choice="$(printf '%s\n' "${sockets[@]}" | fzf --prompt='kitty socket > ' --header='Choose a running kitty instance' --height=40%)" || exit 130
+      printf '%s\n' "$choice"
+      ;;
+  esac
+}
+
+save_session() {
+  local path="$1"
+  local socket
+
+  require_kitty
+  ensure_session_dir
+  socket="$(choose_socket)"
+  kitty @ --to "$socket" ls --output-format session > "$path"
+}
+
+restore_session() {
+  local path="$1"
+
+  require_kitty
+  ensure_session_dir
+  [[ -f "$path" ]] || die "session not found: $path"
+  kitty --detach --session "$path"
+}
+
+delete_session() {
+  local path="$1"
+
+  ensure_session_dir
+  [[ -f "$path" ]] || die "session not found: $path"
+  rm -f "$path"
+}
+
+list_sessions() {
+  ensure_session_dir
+  find "$session_dir" -maxdepth 1 -type f -name '*.kitty' -printf '%f\n' | sed 's/\.kitty$//' | sort
+}
+
+pick_with_fzf() {
+  local prompt="$1"
+  local header="$2"
+
+  command -v fzf >/dev/null 2>&1 || die "fzf is required for terminal interactive mode"
+  fzf --prompt="$prompt" --header="$header" --height=40%
+}
+
+pick_with_rofi() {
+  local prompt="$1"
+
+  command -v rofi >/dev/null 2>&1 || die "rofi is required for Wayland interactive mode"
+  rofi -dmenu -p "$prompt" -i
+}
+
+pick_menu_item() {
+  local prompt="$1"
+  local header="$2"
+
+  if [[ ! -t 0 && ! -t 1 && -n "${WAYLAND_DISPLAY:-}" ]]; then
+    pick_with_rofi "$prompt"
+  else
+    pick_with_fzf "$prompt" "$header"
+  fi
+}
+
+prompt_session_name() {
+  local name
+
+  if [[ ! -t 0 && ! -t 1 && -n "${WAYLAND_DISPLAY:-}" ]]; then
+    name="$(printf '\n' | pick_with_rofi 'save as')"
+  else
+    read -r -p 'save as: ' name
+  fi
+
+  [[ -n "${name// }" ]] || die "session name is required"
+  printf '%s\n' "$name"
+}
+
+interactive_menu() {
+  local choice name
+  local menu_items
+
+  choice="$(
+    if [[ ! -t 0 && ! -t 1 && -n "${WAYLAND_DISPLAY:-}" ]]; then
+      menu_items="$(
+        {
+          printf '[delete saved session]\n'
+          list_sessions
+        }
+      )"
+    else
+      menu_items="$(
+        {
+          printf '[save running kitty session]\n'
+          printf '[delete saved session]\n'
+          list_sessions
+        }
+      )"
+    fi
+    printf '%s\n' "$menu_items" | pick_menu_item 'restses' 'Enter: restore session | choose save/delete entry | Ctrl-C: quit'
+  )" || exit 130
+
+  if [[ "$choice" == "[save running kitty session]" ]]; then
+    name="$(prompt_session_name)"
+    save_session "$(session_path "$name")"
+    printf 'saved %s\n' "$(session_path "$name")"
+    return
+  fi
+
+  if [[ "$choice" == "[delete saved session]" ]]; then
+    name="$(
+      list_sessions | pick_menu_item 'delete session' 'Select a saved session to delete | Ctrl-C: quit'
+    )" || exit 130
+    delete_session "$(session_path "$name")"
+    printf 'deleted %s\n' "$(session_path "$name")"
+    return
+  fi
+
+  restore_session "$(session_path "$choice")"
+  printf 'restored %s\n' "$(session_path "$choice")"
+}
+
+main() {
+  local command="${1:-}"
+
+  case "$command" in
+    "")
+      interactive_menu
+      ;;
+    saveas)
+      shift || true
+      [[ $# -ge 1 ]] || die "usage: restses saveas <name>"
+      save_session "$(session_path "$1")"
+      printf 'saved %s\n' "$(session_path "$1")"
+      ;;
+    delete)
+      shift || true
+      [[ $# -ge 1 ]] || die "usage: restses delete <name>"
+      delete_session "$(session_path "$1")"
+      printf 'deleted %s\n' "$(session_path "$1")"
+      ;;
+    -h|--help|help)
+      cat <<'EOF'
+usage:
+  restses                 interactive session menu
+  restses <name>          restore ~/.local/share/kitty-sessions/<name>.kitty in a new kitty instance
+  restses saveas <name>   dump a running kitty instance to ~/.local/share/kitty-sessions/<name>.kitty
+  restses delete <name>   delete ~/.local/share/kitty-sessions/<name>.kitty
+
+notes:
+  requires kitty remote control plus:
+    allow_remote_control socket-only
+    listen_on unix:@kitty-{kitty_pid}.sock
+EOF
+      ;;
+    *)
+      restore_session "$(session_path "$command")"
+      printf 'restored %s\n' "$(session_path "$command")"
+      ;;
+  esac
+}
+
+main "$@"
